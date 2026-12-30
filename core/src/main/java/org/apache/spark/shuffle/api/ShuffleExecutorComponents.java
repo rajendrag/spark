@@ -43,6 +43,11 @@ public interface ShuffleExecutorComponents {
    */
   void initializeExecutor(String appId, String execId, Map<String, String> extraConfigs);
 
+  /** If present, fetch all ordinary blocks through this backend, regardless of locality. */
+  default Optional<ShuffleBlockFetcher> createShuffleBlockFetcher() {
+    return Optional.empty();
+  }
+
   /**
    * Called once per map task to create a writer that will be responsible for persisting all the
    * partitioned bytes written by that map task.

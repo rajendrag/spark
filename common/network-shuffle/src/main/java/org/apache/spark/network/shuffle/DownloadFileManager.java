@@ -33,4 +33,9 @@ public interface DownloadFileManager {
    * file is registered successfully. If `false`, the caller should clean up the file by itself.
    */
   boolean registerTempFileToClean(DownloadFile file);
+
+  /** Forget a file already deleted by its owner. */
+  default boolean unregisterTempFileToClean(DownloadFile file) {
+    return false;
+  }
 }

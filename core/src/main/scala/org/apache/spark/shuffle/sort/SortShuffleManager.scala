@@ -20,11 +20,12 @@ package org.apache.spark.shuffle.sort
 import java.util.concurrent.ConcurrentHashMap
 
 import scala.jdk.CollectionConverters._
+import scala.jdk.OptionConverters._
 
 import org.apache.spark._
 import org.apache.spark.internal.Logging
 import org.apache.spark.shuffle._
-import org.apache.spark.shuffle.api.ShuffleExecutorComponents
+import org.apache.spark.shuffle.api.{ShuffleBlockFetcher, ShuffleExecutorComponents}
 import org.apache.spark.util.collection.OpenHashSet
 
 /**
@@ -82,6 +83,13 @@ private[spark] class SortShuffleManager(conf: SparkConf)
 
   private lazy val shuffleExecutorComponents = loadShuffleExecutorComponents(conf)
 
+  // Keep stop() from initializing the plugin on a driver that never read a block.
+  @volatile private var initializedFetcher: Option[ShuffleBlockFetcher] = None
+  private lazy val blockFetcher = {
+    initializedFetcher = shuffleExecutorComponents.createShuffleBlockFetcher().toScala
+    initializedFetcher
+  }
+
   override val shuffleBlockResolver =
     new IndexShuffleBlockResolver(conf, taskIdMapsForShuffle = taskIdMapsForShuffle)
 
@@ -126,6 +134,8 @@ private[spark] class SortShuffleManager(conf: SparkConf)
       context: TaskContext,
       metrics: ShuffleReadMetricsReporter): ShuffleReader[K, C] = {
     val baseShuffleHandle = handle.asInstanceOf[BaseShuffleHandle[K, _, C]]
+    require(blockFetcher.isEmpty || !baseShuffleHandle.dependency.isShuffleMergeFinalizedMarked,
+      "External shuffle retrieval does not support merged shuffle outputs")
     val (blocksByAddress, canEnableBatchFetch) =
       if (baseShuffleHandle.dependency.isShuffleMergeFinalizedMarked) {
         val res = SparkEnv.get.mapOutputTracker.getPushBasedShuffleMapSizesByExecutorId(
@@ -139,7 +149,8 @@ private[spark] class SortShuffleManager(conf: SparkConf)
     new BlockStoreShuffleReader(
       handle.asInstanceOf[BaseShuffleHandle[K, _, C]], blocksByAddress, context, metrics,
       shouldBatchFetch =
-        canEnableBatchFetch && canUseBatchFetch(startPartition, endPartition, context))
+        canEnableBatchFetch && canUseBatchFetch(startPartition, endPartition, context),
+      shuffleBlockFetcher = blockFetcher)
   }
 
   /** Get a writer for a given partition. Called on executors by map tasks. */
@@ -190,7 +201,11 @@ private[spark] class SortShuffleManager(conf: SparkConf)
 
   /** Shut down this ShuffleManager. */
   override def stop(): Unit = {
-    shuffleBlockResolver.stop()
+    try {
+      initializedFetcher.foreach(_.close())
+    } finally {
+      shuffleBlockResolver.stop()
+    }
   }
 }
 

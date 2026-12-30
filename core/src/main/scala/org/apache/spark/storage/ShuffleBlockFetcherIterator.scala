@@ -28,6 +28,7 @@ import scala.collection
 import scala.collection.mutable
 import scala.collection.mutable.{ArrayBuffer, HashMap, HashSet, Queue}
 import scala.util.{Failure, Success}
+import scala.util.control.NonFatal
 
 import io.netty.util.internal.OutOfDirectMemoryError
 import org.roaringbitmap.RoaringBitmap
@@ -42,6 +43,7 @@ import org.apache.spark.network.shuffle._
 import org.apache.spark.network.shuffle.checksum.{Cause, ShuffleChecksumHelper}
 import org.apache.spark.network.util.{NettyUtils, TransportConf}
 import org.apache.spark.shuffle.ShuffleReadMetricsReporter
+import org.apache.spark.shuffle.api.{ShuffleBlockFetcher, ShuffleFetchHandle}
 import org.apache.spark.util.{Clock, CompletionIterator, SystemClock, TaskCompletionListener, Utils}
 
 /**
@@ -79,6 +81,7 @@ import org.apache.spark.util.{Clock, CompletionIterator, SystemClock, TaskComple
  * @param checksumAlgorithm the checksum algorithm that is used when calculating the checksum value
  *                         for the block data.
  * @param shuffleMetrics used to report shuffle metrics.
+ * @param shuffleBlockFetcher optional executor backend for all ordinary shuffle blocks.
  * @param doBatchFetch fetch continuous shuffle blocks from same executor in batch if the server
  *                     side supports.
  */
@@ -101,8 +104,38 @@ final class ShuffleBlockFetcherIterator(
     checksumAlgorithm: String,
     shuffleMetrics: ShuffleReadMetricsReporter,
     doBatchFetch: Boolean,
-  clock: Clock = new SystemClock())
+    clock: Clock = new SystemClock(),
+    shuffleBlockFetcher: Option[ShuffleBlockFetcher] = None)
   extends Iterator[(BlockId, InputStream)] with DownloadFileManager with Logging {
+
+  // Preserve the original JVM constructor for existing callers.
+  // scalastyle:off argcount
+  def this(
+      context: TaskContext,
+      shuffleClient: BlockStoreClient,
+      blockManager: BlockManager,
+      mapOutputTracker: MapOutputTracker,
+      blocksByAddress: Iterator[(BlockManagerId, collection.Seq[(BlockId, Long, Int)])],
+      streamWrapper: (BlockId, InputStream) => InputStream,
+      maxBytesInFlight: Long,
+      maxReqsInFlight: Int,
+      maxBlocksInFlightPerAddress: Int,
+      maxReqSizeShuffleToMem: Long,
+      maxAttemptsOnNettyOOM: Int,
+      detectCorrupt: Boolean,
+      detectCorruptUseExtraMemory: Boolean,
+      checksumEnabled: Boolean,
+      checksumAlgorithm: String,
+      shuffleMetrics: ShuffleReadMetricsReporter,
+      doBatchFetch: Boolean,
+      clock: Clock) = {
+    this(context, shuffleClient, blockManager, mapOutputTracker, blocksByAddress,
+      streamWrapper, maxBytesInFlight, maxReqsInFlight, maxBlocksInFlightPerAddress,
+      maxReqSizeShuffleToMem, maxAttemptsOnNettyOOM, detectCorrupt,
+      detectCorruptUseExtraMemory, checksumEnabled, checksumAlgorithm, shuffleMetrics,
+      doBatchFetch, clock, None)
+  }
+  // scalastyle:on argcount
 
   import ShuffleBlockFetcherIterator._
 
@@ -179,6 +212,10 @@ final class ShuffleBlockFetcherIterator(
   @GuardedBy("this")
   private[this] var isZombie = false
 
+  private val external = shuffleBlockFetcher.isDefined
+  @GuardedBy("this")
+  private val pendingFetches = mutable.Map.empty[BlockFetchingListener, ShuffleFetchHandle]
+
   /**
    * A set to store the files used for shuffling remote huge blocks. Files in this set will be
    * deleted when cleanup. This is a layer of defensiveness against disk file leaks.
@@ -192,6 +229,10 @@ final class ShuffleBlockFetcherIterator(
     this, shuffleClient, blockManager, mapOutputTracker, shuffleMetrics)
 
   initialize()
+
+  private def isDiskBuffer(buf: ManagedBuffer): Boolean = {
+    buf.isInstanceOf[FileSegmentManagedBuffer] || buf.isInstanceOf[ShuffleBlockFetcher.DiskBuffer]
+  }
 
   private def withFetchWaitTimeTracked[T](f: => T): T = {
     val startFetchWait = System.nanoTime()
@@ -219,6 +260,10 @@ final class ShuffleBlockFetcherIterator(
       blockManager.diskBlockManager.createTempLocalBlock()._2, transportConf)
   }
 
+  override def unregisterTempFileToClean(file: DownloadFile): Boolean = synchronized {
+    shuffleFilesSet.remove(file)
+  }
+
   override def registerTempFileToClean(file: DownloadFile): Boolean = synchronized {
     if (isZombie) {
       false
@@ -232,8 +277,20 @@ final class ShuffleBlockFetcherIterator(
    * Mark the iterator as zombie, and release all buffers that haven't been deserialized yet.
    */
   private[storage] def cleanup(): Unit = {
-    synchronized {
+    val handles = synchronized {
+      if (isZombie) return
       isZombie = true
+      val pending = pendingFetches.values.toList
+      pendingFetches.clear()
+      pending
+    }
+    // Never invoke plugin code while holding the callback lock.
+    handles.foreach { handle =>
+      try {
+        handle.cancel()
+      } catch {
+        case NonFatal(e) => logWarning("Failed to cancel shuffle fetch", e)
+      }
     }
     releaseCurrentResultBuffer()
     // Release buffers in the results queue
@@ -242,7 +299,7 @@ final class ShuffleBlockFetcherIterator(
       val result = iter.next()
       result match {
         case SuccessFetchResult(blockId, mapIndex, address, _, buf, _) =>
-          if (address != blockManager.blockManagerId) {
+          if (external || address != blockManager.blockManagerId) {
             if (pushBasedFetchHelper.isLocalPushMergedBlockAddress(address) ||
               hostLocalBlocks.contains(blockId -> mapIndex)) {
               shuffleMetricsUpdate(blockId, buf, local = true)
@@ -254,7 +311,7 @@ final class ShuffleBlockFetcherIterator(
         case _ =>
       }
     }
-    shuffleFilesSet.foreach { file =>
+    synchronized { shuffleFilesSet.toList }.foreach { file =>
       if (!file.delete()) {
         logWarning(log"Failed to cleanup shuffle fetch temp file ${MDC(PATH, file.path())}")
       }
@@ -312,8 +369,11 @@ final class ShuffleBlockFetcherIterator(
         // Only add the buffer to results queue if the iterator is not zombie,
         // i.e. cleanup() has not been called yet.
         ShuffleBlockFetcherIterator.this.synchronized {
-          if (!isZombie) {
+          if (!isZombie && (!external || remainingBlocks.contains(blockId))) {
             remainingBlocks -= blockId
+            if (external && remainingBlocks.isEmpty) {
+              pendingFetches.remove(this)
+            }
             blockOOMRetryCounts.remove(blockId)
             val blkId = BlockId(blockId)
             updateMergedReqsDuration(blkId.isShuffleChunk)
@@ -383,7 +443,8 @@ final class ShuffleBlockFetcherIterator(
             // handling the Netty OOM issue, which is not the best way towards memory management.
             // We can get rid of it when we find a way to manage Netty's memory precisely.
             case _: OutOfDirectMemoryError
-                if blockOOMRetryCounts.getOrElseUpdate(blockId, 0) < maxAttemptsOnNettyOOM =>
+                if !external &&
+                  blockOOMRetryCounts.getOrElseUpdate(blockId, 0) < maxAttemptsOnNettyOOM =>
               if (!isZombie) {
                 val failureTimes = blockOOMRetryCounts(blockId)
                 blockOOMRetryCounts(blockId) += 1
@@ -416,12 +477,27 @@ final class ShuffleBlockFetcherIterator(
     // Fetch remote shuffle blocks to disk when the request is too large. Since the shuffle data is
     // already encrypted and compressed over the wire(w.r.t. the related configs), we can just fetch
     // the data and write it to file directly.
-    if (req.size > maxReqSizeShuffleToMem) {
-      shuffleClient.fetchBlocks(address.host, address.port, address.executorId, blockIds.toArray,
-        blockFetchingListener, this)
-    } else {
-      shuffleClient.fetchBlocks(address.host, address.port, address.executorId, blockIds.toArray,
-        blockFetchingListener, null)
+    val toDisk = req.size > maxReqSizeShuffleToMem
+    shuffleBlockFetcher match {
+      case None =>
+        shuffleClient.fetchBlocks(address.host, address.port, address.executorId, blockIds.toArray,
+          blockFetchingListener, if (toDisk) this else null)
+      case Some(fetcher) =>
+        try {
+          val handle = fetcher.fetchBlocks(blockIds.toArray, blockFetchingListener, this,
+            if (toDisk) 0L else maxReqSizeShuffleToMem)
+          val cancel = synchronized {
+            // A synchronous callback or task completion can precede handle registration.
+            if (!isZombie && remainingBlocks.nonEmpty) {
+              pendingFetches(blockFetchingListener) = handle
+            }
+            isZombie
+          }
+          if (cancel) handle.cancel()
+        } catch {
+          case NonFatal(e) =>
+            blockIds.foreach(blockFetchingListener.onBlockFetchFailure(_, e))
+        }
     }
   }
 
@@ -452,7 +528,10 @@ final class ShuffleBlockFetcherIterator(
     val localExecIds = Set(blockManager.blockManagerId.executorId, fallback)
     for ((address, blockInfos) <- blocksByAddress) {
       checkBlockSizes(blockInfos)
-      if (pushBasedFetchHelper.isPushMergedShuffleBlockAddress(address)) {
+      if (external) {
+        // The producer can be local even when the data must be fetched externally.
+        collectFetchRequests(address, blockInfos, collectedRemoteRequests)
+      } else if (pushBasedFetchHelper.isPushMergedShuffleBlockAddress(address)) {
         // These are push-merged blocks or shuffle chunks of these blocks.
         if (address.host == blockManager.blockManagerId.host) {
           numBlocksToFetch += blockInfos.size
@@ -830,7 +909,7 @@ final class ShuffleBlockFetcherIterator(
         shuffleMetrics.incRemoteBlocksFetched(1)
     }
     shuffleMetrics.incRemoteBytesRead(buf.size)
-    if (buf.isInstanceOf[FileSegmentManagedBuffer]) {
+    if (isDiskBuffer(buf)) {
       shuffleMetrics.incRemoteBytesReadToDisk(buf.size)
     }
   }
@@ -866,7 +945,7 @@ final class ShuffleBlockFetcherIterator(
 
       result match {
         case SuccessFetchResult(blockId, mapIndex, address, size, buf, isNetworkReqDone) =>
-          if (address != blockManager.blockManagerId) {
+          if (external || address != blockManager.blockManagerId) {
             if (hostLocalBlocks.contains(blockId -> mapIndex) ||
               pushBasedFetchHelper.isLocalPushMergedBlockAddress(address)) {
               // It is a host local block or a local shuffle chunk
@@ -879,7 +958,7 @@ final class ShuffleBlockFetcherIterator(
           }
           if (isNetworkReqDone) {
             reqsInFlight -= 1
-            resetNettyOOMFlagIfPossible(maxReqSizeShuffleToMem)
+            if (!external) resetNettyOOMFlagIfPossible(maxReqSizeShuffleToMem)
             logDebug("Number of requests in flight " + reqsInFlight)
           }
 
@@ -925,9 +1004,9 @@ final class ShuffleBlockFetcherIterator(
                 bufIn
               }
             } catch {
-              // The exception could only be thrown by local shuffle block
+              // File-backed blocks may fail when opening a local staging file.
               case e: IOException =>
-                assert(buf.isInstanceOf[FileSegmentManagedBuffer])
+                assert(isDiskBuffer(buf))
                 e match {
                   case ce: ClosedByInterruptException =>
                     lazy val error = MDC(ERROR, ce.getMessage)
@@ -982,7 +1061,7 @@ final class ShuffleBlockFetcherIterator(
                   pushBasedFetchHelper.initiateFallbackFetchForPushMergedBlock(blockId, address)
                   // Set result to null to trigger another iteration of the while loop.
                   result = null
-                } else if (buf.isInstanceOf[FileSegmentManagedBuffer]) {
+                } else if (isDiskBuffer(buf)) {
                   throwFetchFailedException(blockId, mapIndex, address, e)
                 } else if (corruptedBlocks.contains(blockId)) {
                   // It's the second time this block is detected corrupted
@@ -1134,7 +1213,7 @@ final class ShuffleBlockFetcherIterator(
         currentResult.mapIndex,
         currentResult.address,
         detectCorrupt && streamCompressedOrEncrypted,
-        currentResult.isNetworkReqDone,
+        currentResult.isNetworkReqDone && !external,
         Option(checkedIn)))
   }
 
@@ -1159,6 +1238,9 @@ final class ShuffleBlockFetcherIterator(
       checkedIn: CheckedInputStream,
       address: BlockManagerId,
       blockId: BlockId): String = {
+    if (external) {
+      return s"Block $blockId is corrupted. External storage diagnosis is unavailable."
+    }
     logInfo("Start corruption diagnosis.")
     blockId match {
       case shuffleBlock: ShuffleBlockId =>
@@ -1220,7 +1302,7 @@ final class ShuffleBlockFetcherIterator(
   }
 
   private def fetchUpToMaxBytes(): Unit = {
-    if (isNettyOOMOnShuffle.get()) {
+    if (!external && isNettyOOMOnShuffle.get()) {
       if (reqsInFlight > 0) {
         // Return immediately if Netty is still OOMed and there're ongoing fetch requests
         return
@@ -1406,8 +1488,11 @@ private class BufferReleasingInputStream(
   override def close(): Unit = {
     if (!closed) {
       try {
-        delegate.close()
-        iterator.releaseCurrentResultBuffer()
+        try {
+          delegate.close()
+        } finally {
+          iterator.releaseCurrentResultBuffer()
+        }
       } finally {
         // Unset the flag when a remote request finished and free memory is fairly enough.
         if (isNetworkReqDone) {

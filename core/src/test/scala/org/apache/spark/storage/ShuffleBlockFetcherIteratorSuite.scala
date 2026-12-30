@@ -44,6 +44,7 @@ import org.apache.spark.network.buffer.{FileSegmentManagedBuffer, ManagedBuffer}
 import org.apache.spark.network.shuffle.{BlockFetchingListener, DownloadFileManager, ExternalBlockStoreClient, MergedBlockMeta, MergedBlocksMetaListener}
 import org.apache.spark.network.util.LimitedInputStream
 import org.apache.spark.shuffle.{FetchFailedException, ShuffleReadMetricsReporter}
+import org.apache.spark.shuffle.api.{ShuffleBlockFetcher, ShuffleFetchHandle}
 import org.apache.spark.storage.BlockManagerId.SHUFFLE_MERGER_IDENTIFIER
 import org.apache.spark.storage.ShuffleBlockFetcherIterator._
 import org.apache.spark.util.Utils
@@ -197,7 +198,8 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
       checksumEnabled: Boolean = true,
       checksumAlgorithm: String = "ADLER32",
       shuffleMetrics: Option[ShuffleReadMetricsReporter] = None,
-      doBatchFetch: Boolean = false): ShuffleBlockFetcherIterator = {
+      doBatchFetch: Boolean = false,
+      fetcher: Option[ShuffleBlockFetcher] = None): ShuffleBlockFetcherIterator = {
     val tContext = taskContext.getOrElse(TaskContext.empty())
     new ShuffleBlockFetcherIterator(
       tContext,
@@ -223,7 +225,8 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
       checksumEnabled,
       checksumAlgorithm,
       shuffleMetrics.getOrElse(tContext.taskMetrics().createTempShuffleReadMetrics()),
-      doBatchFetch)
+      doBatchFetch,
+      shuffleBlockFetcher = fetcher)
   }
   // scalastyle:on argcount
 
@@ -236,6 +239,77 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
       blockSize: Long,
       blockMapIndex: Int): Seq[(BlockId, Long, Int)] = {
     blockIds.map(blockId => (blockId, blockSize, blockMapIndex)).toSeq
+  }
+
+  test("external fetches use remote budgets even for the same executor") {
+    val bm = createMockBlockManager()
+    val blocks = (0 until 3).map(i => ShuffleBlockId(1, i, 0))
+    val calls = mutable.ArrayBuffer.empty[String]
+    val fetcher = new ShuffleBlockFetcher {
+      override def fetchBlocks(
+          ids: Array[String],
+          listener: BlockFetchingListener,
+          files: DownloadFileManager,
+          memory: Long): ShuffleFetchHandle = {
+        assert(memory == 0L)
+        assert(files != null)
+        assert(ids.length == 1)
+        calls += ids.head
+        listener.onBlockFetchSuccess(ids.head, createMockManagedBuffer(10))
+        () => fail("Completed fetch should not be cancelled")
+      }
+    }
+    val iterator = createShuffleBlockIteratorWithDefaults(
+      Map(bm.blockManagerId -> toBlockList(blocks, 10, 0)),
+      blockManager = Some(bm),
+      maxBytesInFlight = 10,
+      maxReqSizeShuffleToMem = 5,
+      fetcher = Some(fetcher))
+    assert(calls.size == 1)
+    iterator.next()._2.close()
+    assert(calls.size == 2)
+    iterator.foreach(_._2.close())
+    iterator.cleanup()
+    assert(calls.toSet == blocks.map(_.toString).toSet)
+    verifyFetchBlocksInvocationCount(0)
+  }
+
+  test("external fetch cancellation discards late callbacks") {
+    var callback: BlockFetchingListener = null
+    var cancelled = false
+    val fetcher = new ShuffleBlockFetcher {
+      override def fetchBlocks(
+          ids: Array[String],
+          listener: BlockFetchingListener,
+          files: DownloadFileManager,
+          memory: Long): ShuffleFetchHandle = {
+        callback = listener
+        () => cancelled = true
+      }
+    }
+    val block = ShuffleBlockId(1, 0, 0)
+    val address = BlockManagerId("other", "test-local-host", 2)
+    val iterator = createShuffleBlockIteratorWithDefaults(
+      Map(address -> toBlockList(Seq(block), 1, 0)), fetcher = Some(fetcher))
+    iterator.cleanup()
+    assert(cancelled)
+    val late = createMockManagedBuffer()
+    callback.onBlockFetchSuccess(block.toString, late)
+    verify(late, never()).retain()
+  }
+
+  test("external submission failure propagates to the reader") {
+    val fetcher = new ShuffleBlockFetcher {
+      override def fetchBlocks(
+          ids: Array[String],
+          listener: BlockFetchingListener,
+          files: DownloadFileManager,
+          memory: Long): ShuffleFetchHandle = throw new IOException("submission failed")
+    }
+    val address = BlockManagerId("other", "other-host", 2)
+    val iterator = createShuffleBlockIteratorWithDefaults(
+      Map(address -> toBlockList(Seq(ShuffleBlockId(1, 3, 0)), 1, 2)), fetcher = Some(fetcher))
+    intercept[FetchFailedException](iterator.next())
   }
 
   test("SPARK-36206: diagnose the block when it's corrupted twice") {

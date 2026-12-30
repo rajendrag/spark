@@ -23,6 +23,7 @@ import org.apache.spark._
 import org.apache.spark.internal.{config, Logging}
 import org.apache.spark.io.CompressionCodec
 import org.apache.spark.serializer.SerializerManager
+import org.apache.spark.shuffle.api.ShuffleBlockFetcher
 import org.apache.spark.storage.{BlockId, BlockManager, BlockManagerId, ShuffleBlockFetcherIterator}
 import org.apache.spark.util.CompletionIterator
 import org.apache.spark.util.collection.ExternalSorter
@@ -38,8 +39,23 @@ private[spark] class BlockStoreShuffleReader[K, C](
     serializerManager: SerializerManager = SparkEnv.get.serializerManager,
     blockManager: BlockManager = SparkEnv.get.blockManager,
     mapOutputTracker: MapOutputTracker = SparkEnv.get.mapOutputTracker,
-    shouldBatchFetch: Boolean = false)
+    shouldBatchFetch: Boolean = false,
+    shuffleBlockFetcher: Option[ShuffleBlockFetcher] = None)
   extends ShuffleReader[K, C] with Logging {
+
+  // Preserve the original JVM constructor for existing callers.
+  def this(
+      handle: BaseShuffleHandle[K, _, C],
+      blocksByAddress: Iterator[(BlockManagerId, collection.Seq[(BlockId, Long, Int)])],
+      context: TaskContext,
+      readMetrics: ShuffleReadMetricsReporter,
+      serializerManager: SerializerManager,
+      blockManager: BlockManager,
+      mapOutputTracker: MapOutputTracker,
+      shouldBatchFetch: Boolean) = {
+    this(handle, blocksByAddress, context, readMetrics, serializerManager, blockManager,
+      mapOutputTracker, shouldBatchFetch, None)
+  }
 
   private val dep = handle.dependency
 
@@ -88,7 +104,8 @@ private[spark] class BlockStoreShuffleReader[K, C](
       SparkEnv.get.conf.get(config.SHUFFLE_CHECKSUM_ENABLED),
       SparkEnv.get.conf.get(config.SHUFFLE_CHECKSUM_ALGORITHM),
       readMetrics,
-      fetchContinuousBlocksInBatch).toCompletionIterator
+      shuffleBlockFetcher.isEmpty && fetchContinuousBlocksInBatch,
+      shuffleBlockFetcher = shuffleBlockFetcher).toCompletionIterator
 
     val serializerInstance = dep.serializer.newInstance()
 
