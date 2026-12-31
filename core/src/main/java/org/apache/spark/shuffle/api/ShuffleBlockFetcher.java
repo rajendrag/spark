@@ -17,14 +17,30 @@
 
 package org.apache.spark.shuffle.api;
 
+import java.util.Optional;
+
 import org.apache.spark.annotation.Private;
 import org.apache.spark.network.buffer.ManagedBuffer;
 import org.apache.spark.network.shuffle.BlockFetchingListener;
 import org.apache.spark.network.shuffle.DownloadFileManager;
+import org.apache.spark.shuffle.api.metadata.BinaryMapOutputMetadata;
 
 /** Executor-scoped, thread-safe retrieval of ordinary shuffle blocks from external storage. */
 @Private
 public interface ShuffleBlockFetcher extends AutoCloseable {
+  /**
+   * Return true to fetch this block through this plugin, false to use Spark's block manager.
+   * Called before locality classification. Must be deterministic, thread-safe and free of I/O.
+   * The metadata belongs to the same committed map attempt as the block ID.
+   */
+  default boolean shouldFetchBlock(
+      int shuffleId,
+      long mapId,
+      int reduceId,
+      Optional<BinaryMapOutputMetadata> metadata) {
+    return true;
+  }
+
   /**
    * Submit a request without blocking the task. Unless cancelled, report one terminal callback
    * per ID, using the original ID. Success transfers a fully materialized block. Release the

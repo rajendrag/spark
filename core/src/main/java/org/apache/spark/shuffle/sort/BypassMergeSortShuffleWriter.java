@@ -48,6 +48,7 @@ import org.apache.spark.shuffle.api.ShuffleExecutorComponents;
 import org.apache.spark.shuffle.api.ShuffleMapOutputWriter;
 import org.apache.spark.shuffle.api.ShufflePartitionWriter;
 import org.apache.spark.shuffle.api.WritableByteChannelWrapper;
+import org.apache.spark.shuffle.api.metadata.MapOutputCommitMessage;
 import org.apache.spark.shuffle.checksum.ShuffleChecksumSupport;
 import org.apache.spark.internal.config.package$;
 import org.apache.spark.scheduler.MapStatus;
@@ -151,10 +152,11 @@ final class BypassMergeSortShuffleWriter<K, V>
         .createMapOutputWriter(shuffleId, mapId, numPartitions);
     try {
       if (!records.hasNext()) {
-        partitionLengths = mapOutputWriter.commitAllPartitions(
-          ShuffleChecksumHelper.EMPTY_CHECKSUM_VALUE).getPartitionLengths();
-        mapStatus = MapStatus$.MODULE$.apply(
-          blockManager.shuffleServerId(), partitionLengths, mapId, getAggregatedChecksumValue());
+        MapOutputCommitMessage message = mapOutputWriter.commitAllPartitions(
+          ShuffleChecksumHelper.EMPTY_CHECKSUM_VALUE);
+        partitionLengths = message.getPartitionLengths();
+        mapStatus = MapStatus$.MODULE$.fromCommitMessage(
+          blockManager.shuffleServerId(), message, mapId, getAggregatedChecksumValue());
         return;
       }
       final SerializerInstance serInstance = serializer.newInstance();
@@ -194,9 +196,10 @@ final class BypassMergeSortShuffleWriter<K, V>
         }
       }
 
-      partitionLengths = writePartitionedData(mapOutputWriter);
-      mapStatus = MapStatus$.MODULE$.apply(
-        blockManager.shuffleServerId(), partitionLengths, mapId, getAggregatedChecksumValue());
+      MapOutputCommitMessage message = writePartitionedData(mapOutputWriter);
+      partitionLengths = message.getPartitionLengths();
+      mapStatus = MapStatus$.MODULE$.fromCommitMessage(
+        blockManager.shuffleServerId(), message, mapId, getAggregatedChecksumValue());
     } catch (Exception e) {
       try {
         mapOutputWriter.abort(e);
@@ -227,9 +230,10 @@ final class BypassMergeSortShuffleWriter<K, V>
   /**
    * Concatenate all of the per-partition files into a single combined file.
    *
-   * @return array of lengths, in bytes, of each partition of the file (used by map output tracker).
+   * @return the commit message for the combined file.
    */
-  private long[] writePartitionedData(ShuffleMapOutputWriter mapOutputWriter) throws IOException {
+  private MapOutputCommitMessage writePartitionedData(ShuffleMapOutputWriter mapOutputWriter)
+      throws IOException {
     // Track location of the partition starts in the output file
     if (partitionWriters != null) {
       final long writeStartTime = System.nanoTime();
@@ -261,8 +265,7 @@ final class BypassMergeSortShuffleWriter<K, V>
       }
       partitionWriters = null;
     }
-    return mapOutputWriter.commitAllPartitions(getChecksumValues(partitionChecksums))
-      .getPartitionLengths();
+    return mapOutputWriter.commitAllPartitions(getChecksumValues(partitionChecksums));
   }
 
   private void writePartitionedDataWithChannel(

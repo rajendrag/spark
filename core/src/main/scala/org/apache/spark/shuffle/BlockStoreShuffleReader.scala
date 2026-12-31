@@ -40,7 +40,8 @@ private[spark] class BlockStoreShuffleReader[K, C](
     blockManager: BlockManager = SparkEnv.get.blockManager,
     mapOutputTracker: MapOutputTracker = SparkEnv.get.mapOutputTracker,
     shouldBatchFetch: Boolean = false,
-    shuffleBlockFetcher: Option[ShuffleBlockFetcher] = None)
+    shuffleBlockFetcher: Option[ShuffleBlockFetcher] = None,
+    metadataLookup: MapOutputMetadataLookup = MapOutputMetadataLookup.empty)
   extends ShuffleReader[K, C] with Logging {
 
   // Preserve the original JVM constructor for existing callers.
@@ -105,7 +106,8 @@ private[spark] class BlockStoreShuffleReader[K, C](
       SparkEnv.get.conf.get(config.SHUFFLE_CHECKSUM_ALGORITHM),
       readMetrics,
       shuffleBlockFetcher.isEmpty && fetchContinuousBlocksInBatch,
-      shuffleBlockFetcher = shuffleBlockFetcher).toCompletionIterator
+      shuffleBlockFetcher = shuffleBlockFetcher,
+      metadataLookup = metadataLookup).toCompletionIterator
 
     val serializerInstance = dep.serializer.newInstance()
 

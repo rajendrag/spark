@@ -41,6 +41,7 @@ import org.apache.spark.io.CompressionCodec
 import org.apache.spark.rpc.{RpcCallContext, RpcEndpoint, RpcEndpointRef, RpcEnv}
 import org.apache.spark.scheduler.{MapStatus, MergeStatus, ShuffleOutputStatus}
 import org.apache.spark.shuffle.MetadataFetchFailedException
+import org.apache.spark.shuffle.api.metadata.BinaryMapOutputMetadata
 import org.apache.spark.storage.{BlockId, BlockManagerId, ShuffleBlockId, ShuffleMergedBlockId}
 import org.apache.spark.util._
 import org.apache.spark.util.ArrayImplicits._
@@ -243,6 +244,10 @@ private class ShuffleStatus(
       invalidateSerializedMapOutputStatusCache()
     } else {
       mapIdToMapIndex.remove(currentMapStatus.mapId)
+      if (currentMapStatus.mapOutputMetadata.isDefined || status.mapOutputMetadata.isDefined) {
+        // A cached attempt ID must never be distributed with the replacement's metadata.
+        invalidateSerializedMapOutputStatusCache()
+      }
     }
     logDebug(s"Checksum of map output for task ${status.mapId} is ${status.checksumValue}")
 
@@ -644,6 +649,26 @@ private[spark] case class GetShufflePushMergersMessage(shuffleId: Int,
 private[spark] case class MapSizesByExecutorId(
   iter: Iterator[(BlockManagerId, collection.Seq[(BlockId, Long, Int)])], enableBatchFetch: Boolean)
 
+/** Immutable references captured alongside the block IDs, indexed by logical map index. */
+private[spark] final class MapOutputMetadataLookup(
+    start: Int,
+    private val entries: Array[BinaryMapOutputMetadata]) {
+  def size: Int = entries.length
+
+  def get(mapIndex: Int): java.util.Optional[BinaryMapOutputMetadata] = {
+    if (entries.isEmpty) java.util.Optional.empty()
+    else java.util.Optional.ofNullable(entries(mapIndex - start))
+  }
+}
+
+private[spark] object MapOutputMetadataLookup {
+  val empty = new MapOutputMetadataLookup(0, Array.empty)
+}
+
+private[spark] final case class ShuffleFetchPlan(
+    mapSizes: MapSizesByExecutorId,
+    lookup: MapOutputMetadataLookup)
+
 /** RpcEndpoint class for MapOutputTrackerMaster */
 private[spark] class MapOutputTrackerMasterEndpoint(
     override val rpcEnv: RpcEnv, tracker: MapOutputTrackerMaster, conf: SparkConf)
@@ -720,6 +745,18 @@ private[spark] abstract class MapOutputTracker(conf: SparkConf) extends Logging 
       throw new SparkException(
         "Error reply received from MapOutputTracker. Expecting true, got " + response.toString)
     }
+  }
+
+  /** Ordinary (non-merged) blocks and their matching attempt metadata. */
+  def getShuffleFetchPlan(
+      shuffleId: Int,
+      startMapIndex: Int,
+      endMapIndex: Int,
+      startPartition: Int,
+      endPartition: Int): ShuffleFetchPlan = {
+    val blocks = getMapSizesByExecutorId(
+      shuffleId, startMapIndex, endMapIndex, startPartition, endPartition)
+    ShuffleFetchPlan(MapSizesByExecutorId(blocks, true), MapOutputMetadataLookup.empty)
   }
 
   // For testing
@@ -1511,6 +1548,16 @@ private[spark] class MapOutputTrackerMaster(
       endMapIndex: Int,
       startPartition: Int,
       endPartition: Int): MapSizesByExecutorId = {
+    getShuffleFetchPlan(
+      shuffleId, startMapIndex, endMapIndex, startPartition, endPartition).mapSizes
+  }
+
+  override def getShuffleFetchPlan(
+      shuffleId: Int,
+      startMapIndex: Int,
+      endMapIndex: Int,
+      startPartition: Int,
+      endPartition: Int): ShuffleFetchPlan = {
     logDebug(s"Fetching outputs for shuffle $shuffleId")
     shuffleStatuses.get(shuffleId) match {
       case Some(shuffleStatus) =>
@@ -1518,11 +1565,13 @@ private[spark] class MapOutputTrackerMaster(
           val actualEndMapIndex = if (endMapIndex == Int.MaxValue) statuses.length else endMapIndex
           logDebug(s"Convert map statuses for shuffle $shuffleId, " +
             s"mappers $startMapIndex-$actualEndMapIndex, partitions $startPartition-$endPartition")
-          MapOutputTracker.convertMapStatuses(
-            shuffleId, startPartition, endPartition, statuses, startMapIndex, actualEndMapIndex)
+          MapOutputTracker.convertWithMetadata(
+            shuffleId, startPartition, endPartition, statuses, startMapIndex, actualEndMapIndex,
+            None)
         }
       case None =>
-        MapSizesByExecutorId(Iterator.empty, true)
+        ShuffleFetchPlan(MapSizesByExecutorId(Iterator.empty, true),
+          MapOutputMetadataLookup.empty)
     }
   }
 
@@ -1631,8 +1680,8 @@ private[spark] class MapOutputTrackerWorker(conf: SparkConf) extends MapOutputTr
       endMapIndex: Int,
       startPartition: Int,
       endPartition: Int): Iterator[(BlockManagerId, collection.Seq[(BlockId, Long, Int)])] = {
-    val mapSizesByExecutorId = getMapSizesByExecutorIdImpl(
-      shuffleId, startMapIndex, endMapIndex, startPartition, endPartition, useMergeResult = false)
+    val mapSizesByExecutorId = getShuffleFetchPlan(
+      shuffleId, startMapIndex, endMapIndex, startPartition, endPartition).mapSizes
     assert(mapSizesByExecutorId.enableBatchFetch == true)
     mapSizesByExecutorId.iter
   }
@@ -1645,6 +1694,17 @@ private[spark] class MapOutputTrackerWorker(conf: SparkConf) extends MapOutputTr
       endPartition: Int): MapSizesByExecutorId = {
     getMapSizesByExecutorIdImpl(
       shuffleId, startMapIndex, endMapIndex, startPartition, endPartition, useMergeResult = true)
+      .mapSizes
+  }
+
+  override def getShuffleFetchPlan(
+      shuffleId: Int,
+      startMapIndex: Int,
+      endMapIndex: Int,
+      startPartition: Int,
+      endPartition: Int): ShuffleFetchPlan = {
+    getMapSizesByExecutorIdImpl(
+      shuffleId, startMapIndex, endMapIndex, startPartition, endPartition, useMergeResult = false)
   }
 
   private def getMapSizesByExecutorIdImpl(
@@ -1653,7 +1713,7 @@ private[spark] class MapOutputTrackerWorker(conf: SparkConf) extends MapOutputTr
       endMapIndex: Int,
       startPartition: Int,
       endPartition: Int,
-      useMergeResult: Boolean): MapSizesByExecutorId = {
+      useMergeResult: Boolean): ShuffleFetchPlan = {
     logDebug(s"Fetching outputs for shuffle $shuffleId")
     val (mapOutputStatuses, mergedOutputStatuses) = getStatuses(shuffleId, conf,
       // enableBatchFetch can be set to false during stage retry when the
@@ -1668,7 +1728,7 @@ private[spark] class MapOutputTrackerWorker(conf: SparkConf) extends MapOutputTr
         if (endMapIndex == Int.MaxValue) mapOutputStatuses.length else endMapIndex
       logDebug(s"Convert map statuses for shuffle $shuffleId, " +
         s"mappers $startMapIndex-$actualEndMapIndex, partitions $startPartition-$endPartition")
-      MapOutputTracker.convertMapStatuses(
+      MapOutputTracker.convertWithMetadata(
         shuffleId, startPartition, endPartition, mapOutputStatuses, startMapIndex,
         actualEndMapIndex, Option(mergedOutputStatuses))
     } catch {
@@ -2044,7 +2104,22 @@ private[spark] object MapOutputTracker extends Logging {
       startMapIndex : Int,
       endMapIndex: Int,
       mergeStatusesOpt: Option[Array[MergeStatus]] = None): MapSizesByExecutorId = {
+    convertWithMetadata(shuffleId, startPartition, endPartition, mapStatuses, startMapIndex,
+      endMapIndex, mergeStatusesOpt).mapSizes
+  }
+
+  private[spark] def convertWithMetadata(
+      shuffleId: Int,
+      startPartition: Int,
+      endPartition: Int,
+      mapStatuses: Array[MapStatus],
+      startMapIndex: Int,
+      endMapIndex: Int,
+      mergeStatusesOpt: Option[Array[MergeStatus]]): ShuffleFetchPlan = {
     assert (mapStatuses != null)
+    val start = math.max(startMapIndex, 0)
+    val end = math.min(endMapIndex, mapStatuses.length)
+    var entries: Array[BinaryMapOutputMetadata] = null
     val splitsByAddress = new HashMap[BlockManagerId, ListBuffer[(BlockId, Long, Int)]]
     var enableBatchFetch = true
     // Only use MergeStatus for reduce tasks that fetch all map outputs. Since a merged shuffle
@@ -2092,9 +2167,13 @@ private[spark] object MapOutputTracker extends Logging {
     } else {
       // Index the statuses directly, so that the work is proportional to the map index range.
       // The range is clamped to the bounds of mapStatuses; an empty or reversed range is a no-op.
-      for (mapIndex <- math.max(startMapIndex, 0) until math.min(endMapIndex, mapStatuses.length)) {
+      for (mapIndex <- start until end) {
         val status = mapStatuses(mapIndex)
         validateStatus(status, shuffleId, startPartition)
+        status.mapOutputMetadata.foreach { bytes =>
+          if (entries == null) entries = new Array[BinaryMapOutputMetadata](end - start)
+          entries(mapIndex - start) = bytes
+        }
         for (part <- startPartition until endPartition) {
           val size = status.getSizeForBlock(part)
           if (size != 0) {
@@ -2105,7 +2184,9 @@ private[spark] object MapOutputTracker extends Logging {
       }
     }
 
-    MapSizesByExecutorId(splitsByAddress.iterator, enableBatchFetch)
+    val lookup = if (entries == null) MapOutputMetadataLookup.empty
+      else new MapOutputMetadataLookup(start, entries)
+    ShuffleFetchPlan(MapSizesByExecutorId(splitsByAddress.iterator, enableBatchFetch), lookup)
   }
 
   /**

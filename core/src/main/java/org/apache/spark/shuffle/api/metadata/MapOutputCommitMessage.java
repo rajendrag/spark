@@ -28,9 +28,8 @@ import org.apache.spark.annotation.Private;
  * Partition lengths represents the length of each block written in the map task. This can
  * be used for downstream readers to allocate resources, such as in-memory buffers.
  * <p>
- * Map output writers can choose to attach arbitrary metadata tags to register with a
- * shuffle output tracker (a module that is currently yet to be built in a future
- * iteration of the shuffle storage APIs).
+ * Spark forwards {@link BinaryMapOutputMetadata} to the configured shuffle block fetcher.
+ * Other metadata implementations are not interpreted or forwarded by the sort shuffle writers.
  */
 @Private
 public final class MapOutputCommitMessage {

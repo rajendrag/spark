@@ -43,7 +43,7 @@ public interface ShuffleExecutorComponents {
    */
   void initializeExecutor(String appId, String execId, Map<String, String> extraConfigs);
 
-  /** If present, fetch all ordinary blocks through this backend, regardless of locality. */
+  /** If present, consult this backend before classifying ordinary blocks by locality. */
   default Optional<ShuffleBlockFetcher> createShuffleBlockFetcher() {
     return Optional.empty();
   }

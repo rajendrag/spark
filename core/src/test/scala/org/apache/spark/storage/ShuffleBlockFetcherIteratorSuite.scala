@@ -37,7 +37,7 @@ import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
 import org.roaringbitmap.RoaringBitmap
 
-import org.apache.spark.{MapOutputTracker, SparkFunSuite, TaskContext}
+import org.apache.spark.{MapOutputMetadataLookup, MapOutputTracker, SparkFunSuite, TaskContext}
 import org.apache.spark.MapOutputTracker.SHUFFLE_PUSH_MAP_ID
 import org.apache.spark.network._
 import org.apache.spark.network.buffer.{FileSegmentManagedBuffer, ManagedBuffer}
@@ -45,6 +45,7 @@ import org.apache.spark.network.shuffle.{BlockFetchingListener, DownloadFileMana
 import org.apache.spark.network.util.LimitedInputStream
 import org.apache.spark.shuffle.{FetchFailedException, ShuffleReadMetricsReporter}
 import org.apache.spark.shuffle.api.{ShuffleBlockFetcher, ShuffleFetchHandle}
+import org.apache.spark.shuffle.api.metadata.BinaryMapOutputMetadata
 import org.apache.spark.storage.BlockManagerId.SHUFFLE_MERGER_IDENTIFIER
 import org.apache.spark.storage.ShuffleBlockFetcherIterator._
 import org.apache.spark.util.Utils
@@ -199,7 +200,9 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
       checksumAlgorithm: String = "ADLER32",
       shuffleMetrics: Option[ShuffleReadMetricsReporter] = None,
       doBatchFetch: Boolean = false,
-      fetcher: Option[ShuffleBlockFetcher] = None): ShuffleBlockFetcherIterator = {
+      fetcher: Option[ShuffleBlockFetcher] = None,
+      lookup: MapOutputMetadataLookup = MapOutputMetadataLookup.empty)
+    : ShuffleBlockFetcherIterator = {
     val tContext = taskContext.getOrElse(TaskContext.empty())
     new ShuffleBlockFetcherIterator(
       tContext,
@@ -226,7 +229,7 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
       checksumAlgorithm,
       shuffleMetrics.getOrElse(tContext.taskMetrics().createTempShuffleReadMetrics()),
       doBatchFetch,
-      shuffleBlockFetcher = fetcher)
+      shuffleBlockFetcher = fetcher, metadataLookup = lookup)
   }
   // scalastyle:on argcount
 
@@ -239,6 +242,47 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
       blockSize: Long,
       blockMapIndex: Int): Seq[(BlockId, Long, Int)] = {
     blockIds.map(blockId => (blockId, blockSize, blockMapIndex)).toSeq
+  }
+
+  test("split one producer between native and plugin requests before dispatch") {
+    val address = BlockManagerId("remote", "other-host", 2)
+    val native = ShuffleBlockId(4, 17L, 0)
+    val custom = ShuffleBlockId(4, 17L, 1)
+    val payload = new BinaryMapOutputMetadata(Array[Byte](23))
+    val lookup = new MapOutputMetadataLookup(5, Array(payload))
+    configureMockTransfer(Map(native -> createMockManagedBuffer()))
+    val routed = mutable.ArrayBuffer.empty[Int]
+    val fetcher = new ShuffleBlockFetcher {
+      override def shouldFetchBlock(
+          shuffleId: Int,
+          mapId: Long,
+          reduceId: Int,
+          data: java.util.Optional[BinaryMapOutputMetadata]): Boolean = {
+        assert(shuffleId == 4 && mapId == 17L)
+        assert(data.get() eq payload)
+        routed += reduceId
+        reduceId == 1
+      }
+      override def fetchBlocks(
+          ids: Array[String],
+          listener: BlockFetchingListener,
+          manager: DownloadFileManager,
+          memory: Long): ShuffleFetchHandle = {
+        assert(ids.toList == List(custom.toString))
+        listener.onBlockFetchSuccess(ids.head, createMockManagedBuffer())
+        () => ()
+      }
+    }
+    val reader = createShuffleBlockIteratorWithDefaults(
+      Map(address -> toBlockList(Seq(native, custom), 1L, 5)),
+      maxReqsInFlight = 1, fetcher = Some(fetcher), lookup = lookup)
+    val seen = reader.map { case (id, in) =>
+      in.close()
+      id
+    }.toSet
+    assert(seen == Set(native, custom))
+    assert(routed.toList == List(0, 1))
+    verifyFetchBlocksInvocationCount(1)
   }
 
   test("external fetches use remote budgets even for the same executor") {

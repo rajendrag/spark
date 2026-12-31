@@ -28,12 +28,44 @@ import org.apache.spark.{SparkConf, SparkContext, SparkEnv, SparkFunSuite}
 import org.apache.spark.LocalSparkContext._
 import org.apache.spark.internal.config
 import org.apache.spark.serializer.{JavaSerializer, KryoSerializer}
+import org.apache.spark.shuffle.api.metadata.{BinaryMapOutputMetadata, MapOutputCommitMessage}
 import org.apache.spark.storage.BlockManagerId
 import org.apache.spark.util.{SizeEstimator, Utils}
 import org.apache.spark.util.collection.Utils.createArray
 
 class MapStatusSuite extends SparkFunSuite {
   private def doReturn(value: Any) = org.mockito.Mockito.doReturn(value, Seq.empty: _*)
+
+  test("binary map metadata survives both status encodings and serializers") {
+    val bytes = Array[Byte](12, 3, 4)
+    val payload = new BinaryMapOutputMetadata(bytes)
+    bytes(0) = 99
+    assert(payload.asReadOnlyBuffer().isReadOnly)
+    assert(payload.asReadOnlyBuffer().get() == 12)
+    val loc = BlockManagerId("a", "host", 123)
+    val conf = new SparkConf(false).set("spark.kryo.registrationRequired", "true")
+    for (count <- Seq(2, 10000)) {
+      val lengths = Array.fill(count)(64L)
+      lengths(0) = 0L
+      val message = MapOutputCommitMessage.of(lengths, payload)
+      val status = MapStatus.fromCommitMessage(loc, message, 17L, 42L)
+      val native = MapStatus.fromCommitMessage(loc, MapOutputCommitMessage.of(lengths), 17L, 42L)
+      assert(native.mapOutputMetadata.isEmpty)
+      assert(native.getClass == MapStatus(loc, lengths, 17L, 42L).getClass)
+      for (serializer <- Seq(new JavaSerializer(conf), new KryoSerializer(conf))) {
+        val instance = serializer.newInstance()
+        val copy = instance.deserialize[MapStatus](instance.serialize(status))
+        assert(copy.mapId == 17L && copy.checksumValue == 42L)
+        assert(copy.location == loc)
+        assert(copy.getSizeForBlock(0) == 0)
+        assert(copy.getSizeForBlock(1) == native.getSizeForBlock(1))
+        assert(copy.mapOutputMetadata.get.asReadOnlyBuffer() == payload.asReadOnlyBuffer())
+        val moved = BlockManagerId("b", "host", 124)
+        copy.updateLocation(moved)
+        assert(copy.location == moved)
+      }
+    }
+  }
 
   test("compressSize") {
     assert(MapStatus.compressSize(0L) === 0)

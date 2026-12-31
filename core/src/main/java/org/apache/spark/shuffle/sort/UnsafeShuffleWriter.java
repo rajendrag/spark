@@ -59,6 +59,7 @@ import org.apache.spark.shuffle.api.ShuffleMapOutputWriter;
 import org.apache.spark.shuffle.api.ShufflePartitionWriter;
 import org.apache.spark.shuffle.api.SingleSpillShuffleMapOutputWriter;
 import org.apache.spark.shuffle.api.WritableByteChannelWrapper;
+import org.apache.spark.shuffle.api.metadata.MapOutputCommitMessage;
 import org.apache.spark.shuffle.checksum.RowBasedChecksum;
 import org.apache.spark.storage.BlockManager;
 import org.apache.spark.storage.TimeTrackingOutputStream;
@@ -236,8 +237,10 @@ public class UnsafeShuffleWriter<K, V> extends ShuffleWriter<K, V> {
     serBuffer = null;
     serOutputStream = null;
     final SpillInfo[] spills = sorter.closeAndGetSpills();
+    final MapOutputCommitMessage message;
     try {
-      partitionLengths = mergeSpills(spills);
+      message = mergeSpills(spills);
+      partitionLengths = message.getPartitionLengths();
     } finally {
       sorter = null;
       for (SpillInfo spill : spills) {
@@ -247,8 +250,8 @@ public class UnsafeShuffleWriter<K, V> extends ShuffleWriter<K, V> {
         }
       }
     }
-    mapStatus = MapStatus$.MODULE$.apply(
-      blockManager.shuffleServerId(), partitionLengths, mapId, getAggregatedChecksumValue());
+    mapStatus = MapStatus$.MODULE$.fromCommitMessage(
+      blockManager.shuffleServerId(), message, mapId, getAggregatedChecksumValue());
   }
 
   @VisibleForTesting
@@ -281,37 +284,30 @@ public class UnsafeShuffleWriter<K, V> extends ShuffleWriter<K, V> {
    * Merge zero or more spill files together, choosing the fastest merging strategy based on the
    * number of spills and the IO compression codec.
    *
-   * @return the partition lengths in the merged file.
+   * @return the commit message for the merged file.
    */
-  private long[] mergeSpills(SpillInfo[] spills) throws IOException {
-    long[] partitionLengths;
+  private MapOutputCommitMessage mergeSpills(SpillInfo[] spills) throws IOException {
     if (spills.length == 0) {
       final ShuffleMapOutputWriter mapWriter = shuffleExecutorComponents
           .createMapOutputWriter(shuffleId, mapId, partitioner.numPartitions());
-      return mapWriter.commitAllPartitions(
-        ShuffleChecksumHelper.EMPTY_CHECKSUM_VALUE).getPartitionLengths();
+      return mapWriter.commitAllPartitions(ShuffleChecksumHelper.EMPTY_CHECKSUM_VALUE);
     } else if (spills.length == 1) {
       Optional<SingleSpillShuffleMapOutputWriter> maybeSingleFileWriter =
           shuffleExecutorComponents.createSingleFileMapOutputWriter(shuffleId, mapId);
       if (maybeSingleFileWriter.isPresent()) {
-        // Here, we don't need to perform any metrics updates because the bytes written to this
-        // output file would have already been counted as shuffle bytes written.
-        partitionLengths = spills[0].partitionLengths;
-        logger.debug("Merge shuffle spills for mapId {} with length {}", mapId,
-            partitionLengths.length);
+        // Single-file transfer has no metadata channel. Its bytes were counted during spill.
+        long[] lengths = spills[0].partitionLengths;
+        logger.debug("Merge shuffle spills for mapId {} with length {}", mapId, lengths.length);
         maybeSingleFileWriter.get()
-          .transferMapSpillFile(spills[0].file, partitionLengths, sorter.getChecksums());
-      } else {
-        partitionLengths = mergeSpillsUsingStandardWriter(spills);
+          .transferMapSpillFile(spills[0].file, lengths, sorter.getChecksums());
+        return MapOutputCommitMessage.of(lengths);
       }
-    } else {
-      partitionLengths = mergeSpillsUsingStandardWriter(spills);
     }
-    return partitionLengths;
+    return mergeSpillsUsingStandardWriter(spills);
   }
 
-  private long[] mergeSpillsUsingStandardWriter(SpillInfo[] spills) throws IOException {
-    long[] partitionLengths;
+  private MapOutputCommitMessage mergeSpillsUsingStandardWriter(SpillInfo[] spills)
+      throws IOException {
     final boolean compressionEnabled = (boolean) sparkConf.get(package$.MODULE$.SHUFFLE_COMPRESS());
     final CompressionCodec compressionCodec = CompressionCodec$.MODULE$.createCodec(sparkConf);
     final boolean fastMergeEnabled =
@@ -347,7 +343,7 @@ public class UnsafeShuffleWriter<K, V> extends ShuffleWriter<K, V> {
         logger.debug("Using slow merge");
         mergeSpillsWithFileStream(spills, mapWriter, compressionCodec);
       }
-      partitionLengths = mapWriter.commitAllPartitions(sorter.getChecksums()).getPartitionLengths();
+      return mapWriter.commitAllPartitions(sorter.getChecksums());
     } catch (Exception e) {
       try {
         mapWriter.abort(e);
@@ -357,7 +353,6 @@ public class UnsafeShuffleWriter<K, V> extends ShuffleWriter<K, V> {
       }
       throw e;
     }
-    return partitionLengths;
   }
 
   /**

@@ -26,6 +26,7 @@ import org.roaringbitmap.RoaringBitmap
 
 import org.apache.spark.SparkEnv
 import org.apache.spark.internal.config
+import org.apache.spark.shuffle.api.metadata.{BinaryMapOutputMetadata, MapOutputCommitMessage}
 import org.apache.spark.storage.BlockManagerId
 import org.apache.spark.util.Utils
 
@@ -65,10 +66,50 @@ private[spark] sealed trait MapStatus extends ShuffleOutputStatus {
    * output data has changed across different map task retries.
    */
   def checksumValue: Long = 0
+
+  def mapOutputMetadata: Option[BinaryMapOutputMetadata] = None
 }
 
 
+/** Keep the native status encodings unchanged for outputs without binary metadata. */
+private[spark] final class MapStatusWithMetadata(
+    private var delegate: MapStatus,
+    private var metadata: BinaryMapOutputMetadata)
+  extends MapStatus with Externalizable {
+
+  def this() = this(null, null)
+
+  override def location: BlockManagerId = delegate.location
+  override def updateLocation(newLoc: BlockManagerId): Unit = delegate.updateLocation(newLoc)
+  override def getSizeForBlock(reduceId: Int): Long = delegate.getSizeForBlock(reduceId)
+  override def mapId: Long = delegate.mapId
+  override def checksumValue: Long = delegate.checksumValue
+  override def mapOutputMetadata: Option[BinaryMapOutputMetadata] = Some(metadata)
+
+  override def writeExternal(out: ObjectOutput): Unit = {
+    out.writeObject(delegate)
+    metadata.writeTo(out)
+  }
+
+  override def readExternal(in: ObjectInput): Unit = {
+    delegate = in.readObject().asInstanceOf[MapStatus]
+    metadata = BinaryMapOutputMetadata.readFrom(in)
+  }
+}
+
 private[spark] object MapStatus {
+
+  def fromCommitMessage(
+      loc: BlockManagerId,
+      message: MapOutputCommitMessage,
+      mapTaskId: Long,
+      checksumVal: Long): MapStatus = {
+    val status = apply(loc, message.getPartitionLengths, mapTaskId, checksumVal)
+    message.getMapOutputMetadata.orElse(null) match {
+      case bytes: BinaryMapOutputMetadata => new MapStatusWithMetadata(status, bytes)
+      case _ => status
+    }
+  }
 
   /**
    * Min partition number to use [[HighlyCompressedMapStatus]]. A bit ugly here because in test

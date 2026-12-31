@@ -83,9 +83,10 @@ private[spark] class SortShuffleWriter[K, V, C](
     val mapOutputWriter = shuffleExecutorComponents.createMapOutputWriter(
       dep.shuffleId, mapId, dep.partitioner.numPartitions)
     sorter.writePartitionedMapOutput(dep.shuffleId, mapId, mapOutputWriter, writeMetrics)
-    partitionLengths = mapOutputWriter.commitAllPartitions(sorter.getChecksums).getPartitionLengths
-    mapStatus =
-      MapStatus(blockManager.shuffleServerId, partitionLengths, mapId, getAggregatedChecksumValue)
+    val message = mapOutputWriter.commitAllPartitions(sorter.getChecksums)
+    partitionLengths = message.getPartitionLengths
+    mapStatus = MapStatus.fromCommitMessage(
+      blockManager.shuffleServerId, message, mapId, getAggregatedChecksumValue)
   }
 
   /** Close this writer, passing along whether the map completed */

@@ -37,6 +37,7 @@ import org.apache.spark.network.shuffle.ExternalBlockStoreClient
 import org.apache.spark.rpc.{RpcAddress, RpcCallContext, RpcEndpoint, RpcEndpointRef, RpcEnv}
 import org.apache.spark.scheduler.{CompressedMapStatus, HighlyCompressedMapStatus, MapStatus, MergeStatus}
 import org.apache.spark.shuffle.FetchFailedException
+import org.apache.spark.shuffle.api.metadata.{BinaryMapOutputMetadata, MapOutputCommitMessage}
 import org.apache.spark.storage.{BlockManagerId, BlockManagerMasterEndpoint, ShuffleBlockId, ShuffleMergedBlockId}
 import org.apache.spark.util.collection.Utils.createArray
 
@@ -51,6 +52,55 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
   def createRpcEnv(name: String, host: String = "localhost", port: Int = 0,
       securityManager: SecurityManager = new SecurityManager(conf)): RpcEnv = {
     RpcEnv.create(name, host, port, conf, securityManager)
+  }
+
+  test("sidecar references are range scoped and stable across map attempt replacement") {
+    val loc = BlockManagerId("e", "host", 123)
+    val bytes = new BinaryMapOutputMetadata(Array[Byte](1, 2))
+    val lengths = Array[Long](1, 0, 3)
+    val statuses = Array.tabulate[MapStatus](5)(i => MapStatus(loc, lengths, i))
+    statuses(2) = MapStatus.fromCommitMessage(
+      loc, MapOutputCommitMessage.of(lengths, bytes), 99L, 0L)
+    def read(start: Int, end: Int): ShuffleFetchPlan =
+      MapOutputTracker.convertWithMetadata(7, 0, 3, statuses, start, end, None)
+
+    assert(read(0, 2).lookup eq MapOutputMetadataLookup.empty)
+    assert(read(4, 1).lookup eq MapOutputMetadataLookup.empty)
+    assert(read(-1, 3).lookup.size == 3)
+    assert(read(2, Int.MaxValue).lookup.size == 3)
+    val snapshot = read(1, 3)
+    statuses(2) = MapStatus(loc, lengths, 101L)
+    assert(snapshot.lookup.size == 2)
+    assert(!snapshot.lookup.get(1).isPresent)
+    assert(snapshot.lookup.get(2).get() eq bytes)
+    val selected = snapshot.mapSizes.iter.flatMap(_._2).filter(_._3 == 2).map(_._1).toList
+    assert(selected == List(ShuffleBlockId(7, 99, 0), ShuffleBlockId(7, 99, 2)))
+    assert(read(1, 3).lookup eq MapOutputMetadataLookup.empty)
+  }
+
+  gridTest("worker receives matching attempt IDs and metadata after epoch refresh")(
+      Seq(1L, 1024L * 1024L)) { threshold =>
+    val config = new SparkConf(false)
+      .set(SHUFFLE_MAPOUTPUT_MIN_SIZE_FOR_BROADCAST, threshold)
+      .set(PUSH_BASED_SHUFFLE_ENABLED, false)
+    withSpark(new SparkContext("local", "metadata", config)) { sc =>
+      val master = sc.env.mapOutputTracker.asInstanceOf[MapOutputTrackerMaster]
+      master.registerShuffle(33, 1, 2)
+      val worker = new MapOutputTrackerWorker(config)
+      worker.trackerEndpoint = master.trackerEndpoint
+      for (attempt <- Seq(42, 43)) {
+        val payload = new BinaryMapOutputMetadata(Array(attempt.toByte))
+        val message = MapOutputCommitMessage.of(Array(1L, 2L), payload)
+        val loc = BlockManagerId("e", "host", 123)
+        master.registerMapOutput(33, 0, MapStatus.fromCommitMessage(loc, message, attempt, 0L))
+        master.incrementEpoch()
+        worker.updateEpoch(master.getEpoch)
+        val plan = worker.getShuffleFetchPlan(33, 0, Int.MaxValue, 1, 2)
+        assert(plan.lookup.get(0).get().asReadOnlyBuffer().get() == attempt)
+        assert(plan.mapSizes.iter.next()._2.head._1 == ShuffleBlockId(33, attempt, 1))
+        assert(master.getNumCachedSerializedBroadcast == (if (threshold == 1) 1 else 0))
+      }
+    }
   }
 
   test("master start and stop") {

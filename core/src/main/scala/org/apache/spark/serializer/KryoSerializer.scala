@@ -45,7 +45,8 @@ import org.apache.spark.internal.LogKeys.CLASS_NAME
 import org.apache.spark.internal.config.Kryo._
 import org.apache.spark.internal.io.FileCommitProtocol._
 import org.apache.spark.network.util.ByteUnit
-import org.apache.spark.scheduler.{CompressedMapStatus, HighlyCompressedMapStatus}
+import org.apache.spark.scheduler.{CompressedMapStatus, HighlyCompressedMapStatus, MapStatusWithMetadata}
+import org.apache.spark.shuffle.api.metadata.BinaryMapOutputMetadata
 import org.apache.spark.storage._
 import org.apache.spark.unsafe.types.{TimestampNanosVal, UTF8String}
 import org.apache.spark.util.{BoundedPriorityQueue, ByteBufferInputStream, NextIterator, SerializableConfiguration, SerializableJobConf, Utils}
@@ -557,7 +558,9 @@ private[serializer] object KryoSerializer {
     classOf[TaskCommitMessage],
     classOf[SerializedLambda],
     classOf[BitSet],
-    classOf[java.util.HashMap[_, _]]
+    classOf[java.util.HashMap[_, _]],
+    classOf[MapStatusWithMetadata],
+    classOf[BinaryMapOutputMetadata]
   )
 
   private val toRegisterSerializer = Map[Class[_], KryoClassSerializer[_]](
