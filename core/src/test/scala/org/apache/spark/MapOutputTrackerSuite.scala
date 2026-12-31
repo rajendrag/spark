@@ -64,18 +64,18 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
     def read(start: Int, end: Int): ShuffleFetchPlan =
       MapOutputTracker.convertWithMetadata(7, 0, 3, statuses, start, end, None)
 
-    assert(read(0, 2).lookup eq MapOutputMetadataLookup.empty)
-    assert(read(4, 1).lookup eq MapOutputMetadataLookup.empty)
-    assert(read(-1, 3).lookup.size == 3)
-    assert(read(2, Int.MaxValue).lookup.size == 3)
+    assert(read(0, 2).metadataIndex eq MapOutputMetadataIndex.empty)
+    assert(read(4, 1).metadataIndex eq MapOutputMetadataIndex.empty)
+    assert(read(-1, 3).metadataIndex.size == 3)
+    assert(read(2, Int.MaxValue).metadataIndex.size == 3)
     val snapshot = read(1, 3)
     statuses(2) = MapStatus(loc, lengths, 101L)
-    assert(snapshot.lookup.size == 2)
-    assert(!snapshot.lookup.get(1).isPresent)
-    assert(snapshot.lookup.get(2).get() eq bytes)
+    assert(snapshot.metadataIndex.size == 2)
+    assert(!snapshot.metadataIndex.get(1).isPresent)
+    assert(snapshot.metadataIndex.get(2).get() eq bytes)
     val selected = snapshot.mapSizes.iter.flatMap(_._2).filter(_._3 == 2).map(_._1).toList
     assert(selected == List(ShuffleBlockId(7, 99, 0), ShuffleBlockId(7, 99, 2)))
-    assert(read(1, 3).lookup eq MapOutputMetadataLookup.empty)
+    assert(read(1, 3).metadataIndex eq MapOutputMetadataIndex.empty)
   }
 
   gridTest("worker receives matching attempt IDs and metadata after epoch refresh")(
@@ -96,7 +96,7 @@ class MapOutputTrackerSuite extends SparkFunSuite with LocalSparkContext {
         master.incrementEpoch()
         worker.updateEpoch(master.getEpoch)
         val plan = worker.getShuffleFetchPlan(33, 0, Int.MaxValue, 1, 2)
-        assert(plan.lookup.get(0).get().asReadOnlyBuffer().get() == attempt)
+        assert(plan.metadataIndex.get(0).get().asReadOnlyBuffer().get() == attempt)
         assert(plan.mapSizes.iter.next()._2.head._1 == ShuffleBlockId(33, attempt, 1))
         assert(master.getNumCachedSerializedBroadcast == (if (threshold == 1) 1 else 0))
       }

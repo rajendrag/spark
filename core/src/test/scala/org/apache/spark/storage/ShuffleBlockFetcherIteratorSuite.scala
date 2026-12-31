@@ -37,7 +37,7 @@ import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
 import org.roaringbitmap.RoaringBitmap
 
-import org.apache.spark.{MapOutputMetadataLookup, MapOutputTracker, SparkFunSuite, TaskContext}
+import org.apache.spark.{MapOutputMetadataIndex, MapOutputTracker, SparkFunSuite, TaskContext}
 import org.apache.spark.MapOutputTracker.SHUFFLE_PUSH_MAP_ID
 import org.apache.spark.network._
 import org.apache.spark.network.buffer.{FileSegmentManagedBuffer, ManagedBuffer}
@@ -201,7 +201,7 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
       shuffleMetrics: Option[ShuffleReadMetricsReporter] = None,
       doBatchFetch: Boolean = false,
       fetcher: Option[ShuffleBlockFetcher] = None,
-      lookup: MapOutputMetadataLookup = MapOutputMetadataLookup.empty)
+      metadataIndex: MapOutputMetadataIndex = MapOutputMetadataIndex.empty)
     : ShuffleBlockFetcherIterator = {
     val tContext = taskContext.getOrElse(TaskContext.empty())
     new ShuffleBlockFetcherIterator(
@@ -229,7 +229,7 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
       checksumAlgorithm,
       shuffleMetrics.getOrElse(tContext.taskMetrics().createTempShuffleReadMetrics()),
       doBatchFetch,
-      shuffleBlockFetcher = fetcher, metadataLookup = lookup)
+      shuffleBlockFetcher = fetcher, metadataIndex = metadataIndex)
   }
   // scalastyle:on argcount
 
@@ -249,7 +249,7 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
     val native = ShuffleBlockId(4, 17L, 0)
     val custom = ShuffleBlockId(4, 17L, 1)
     val payload = new BinaryMapOutputMetadata(Array[Byte](23))
-    val lookup = new MapOutputMetadataLookup(5, Array(payload))
+    val metadataIndex = new MapOutputMetadataIndex(5, Array(payload))
     configureMockTransfer(Map(native -> createMockManagedBuffer()))
     val routed = mutable.ArrayBuffer.empty[Int]
     val fetcher = new ShuffleBlockFetcher {
@@ -275,7 +275,7 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
     }
     val reader = createShuffleBlockIteratorWithDefaults(
       Map(address -> toBlockList(Seq(native, custom), 1L, 5)),
-      maxReqsInFlight = 1, fetcher = Some(fetcher), lookup = lookup)
+      maxReqsInFlight = 1, fetcher = Some(fetcher), metadataIndex = metadataIndex)
     val seen = reader.map { case (id, in) =>
       in.close()
       id

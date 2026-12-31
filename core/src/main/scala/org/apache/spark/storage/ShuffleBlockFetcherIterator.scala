@@ -33,7 +33,7 @@ import scala.util.control.NonFatal
 import io.netty.util.internal.OutOfDirectMemoryError
 import org.roaringbitmap.RoaringBitmap
 
-import org.apache.spark.{MapOutputMetadataLookup, MapOutputTracker, SparkException, TaskContext}
+import org.apache.spark.{MapOutputMetadataIndex, MapOutputTracker, SparkException, TaskContext}
 import org.apache.spark.MapOutputTracker.SHUFFLE_PUSH_MAP_ID
 import org.apache.spark.errors.SparkCoreErrors
 import org.apache.spark.internal.Logging
@@ -82,7 +82,7 @@ import org.apache.spark.util.{Clock, CompletionIterator, SystemClock, TaskComple
  *                         for the block data.
  * @param shuffleMetrics used to report shuffle metrics.
  * @param shuffleBlockFetcher optional backend consulted before classifying ordinary blocks.
- * @param metadataLookup opaque map metadata captured with blocksByAddress.
+ * @param metadataIndex opaque map metadata captured with blocksByAddress.
  * @param doBatchFetch fetch continuous shuffle blocks from same executor in batch if the server
  *                     side supports.
  */
@@ -107,7 +107,7 @@ final class ShuffleBlockFetcherIterator(
     doBatchFetch: Boolean,
     clock: Clock = new SystemClock(),
     shuffleBlockFetcher: Option[ShuffleBlockFetcher] = None,
-    metadataLookup: MapOutputMetadataLookup = MapOutputMetadataLookup.empty)
+    metadataIndex: MapOutputMetadataIndex = MapOutputMetadataIndex.empty)
   extends Iterator[(BlockId, InputStream)] with DownloadFileManager with Logging {
 
   // Preserve the original JVM constructor for existing callers.
@@ -229,7 +229,7 @@ final class ShuffleBlockFetcherIterator(
   private[this] val pushBasedFetchHelper = new PushBasedFetchHelper(
     this, shuffleClient, blockManager, mapOutputTracker, shuffleMetrics)
 
-  initialize(metadataLookup)
+  initialize(metadataIndex)
 
   private def isDiskBuffer(buf: ManagedBuffer): Boolean = {
     buf.isInstanceOf[FileSegmentManagedBuffer] || buf.isInstanceOf[ShuffleBlockFetcher.DiskBuffer]
@@ -513,7 +513,7 @@ final class ShuffleBlockFetcherIterator(
       hostLocalBlocksByExecutor:
         mutable.LinkedHashMap[BlockManagerId, collection.Seq[(BlockId, Long, Int)]],
       pushMergedLocalBlocks: mutable.LinkedHashSet[BlockId],
-      lookup: MapOutputMetadataLookup = MapOutputMetadataLookup.empty)
+      metadataIndex: MapOutputMetadataIndex = MapOutputMetadataIndex.empty)
     : ArrayBuffer[FetchRequest] = {
     logDebug(s"maxBytesInFlight: $maxBytesInFlight, targetRemoteRequestSize: "
       + s"$targetRemoteRequestSize, maxBlocksInFlightPerAddress: $maxBlocksInFlightPerAddress")
@@ -539,7 +539,7 @@ final class ShuffleBlockFetcherIterator(
         case Some(fetcher) =>
           val (pluginBlocks, nativeBlocks) = blocks.partition {
             case (ShuffleBlockId(shuffleId, mapId, reduceId), _, mapIndex) =>
-              fetcher.shouldFetchBlock(shuffleId, mapId, reduceId, lookup.get(mapIndex))
+              fetcher.shouldFetchBlock(shuffleId, mapId, reduceId, metadataIndex.get(mapIndex))
             case _ => false
           }
           if (pluginBlocks.nonEmpty) {
@@ -852,7 +852,7 @@ final class ShuffleBlockFetcherIterator(
     }
   }
 
-  private[this] def initialize(lookup: MapOutputMetadataLookup): Unit = {
+  private[this] def initialize(metadataIndex: MapOutputMetadataIndex): Unit = {
     // Add a task completion callback (called in both success case and failure case) to cleanup.
     context.addTaskCompletionListener(onCompleteCallback)
     // Local blocks to fetch, excluding zero-sized blocks.
@@ -863,7 +863,7 @@ final class ShuffleBlockFetcherIterator(
     // Partition blocks by the different fetch modes: local, host-local, push-merged-local and
     // remote blocks.
     val remoteRequests = partitionBlocksByFetchMode(
-      blocksByAddress, localBlocks, hostLocalBlocksByExecutor, pushMergedLocalBlocks, lookup)
+      blocksByAddress, localBlocks, hostLocalBlocksByExecutor, pushMergedLocalBlocks, metadataIndex)
     // Add the remote requests into our queue in a random order
     fetchRequests ++= Utils.randomize(remoteRequests)
     assert ((0 == reqsInFlight) == (0 == bytesInFlight),

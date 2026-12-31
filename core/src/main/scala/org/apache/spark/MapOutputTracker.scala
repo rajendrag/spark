@@ -650,7 +650,7 @@ private[spark] case class MapSizesByExecutorId(
   iter: Iterator[(BlockManagerId, collection.Seq[(BlockId, Long, Int)])], enableBatchFetch: Boolean)
 
 /** Immutable references captured alongside the block IDs, indexed by logical map index. */
-private[spark] final class MapOutputMetadataLookup(
+private[spark] final class MapOutputMetadataIndex(
     start: Int,
     private val entries: Array[BinaryMapOutputMetadata]) {
   def size: Int = entries.length
@@ -661,13 +661,13 @@ private[spark] final class MapOutputMetadataLookup(
   }
 }
 
-private[spark] object MapOutputMetadataLookup {
-  val empty = new MapOutputMetadataLookup(0, Array.empty)
+private[spark] object MapOutputMetadataIndex {
+  val empty = new MapOutputMetadataIndex(0, Array.empty)
 }
 
 private[spark] final case class ShuffleFetchPlan(
     mapSizes: MapSizesByExecutorId,
-    lookup: MapOutputMetadataLookup)
+    metadataIndex: MapOutputMetadataIndex)
 
 /** RpcEndpoint class for MapOutputTrackerMaster */
 private[spark] class MapOutputTrackerMasterEndpoint(
@@ -756,7 +756,7 @@ private[spark] abstract class MapOutputTracker(conf: SparkConf) extends Logging 
       endPartition: Int): ShuffleFetchPlan = {
     val blocks = getMapSizesByExecutorId(
       shuffleId, startMapIndex, endMapIndex, startPartition, endPartition)
-    ShuffleFetchPlan(MapSizesByExecutorId(blocks, true), MapOutputMetadataLookup.empty)
+    ShuffleFetchPlan(MapSizesByExecutorId(blocks, true), MapOutputMetadataIndex.empty)
   }
 
   // For testing
@@ -1571,7 +1571,7 @@ private[spark] class MapOutputTrackerMaster(
         }
       case None =>
         ShuffleFetchPlan(MapSizesByExecutorId(Iterator.empty, true),
-          MapOutputMetadataLookup.empty)
+          MapOutputMetadataIndex.empty)
     }
   }
 
@@ -2184,9 +2184,10 @@ private[spark] object MapOutputTracker extends Logging {
       }
     }
 
-    val lookup = if (entries == null) MapOutputMetadataLookup.empty
-      else new MapOutputMetadataLookup(start, entries)
-    ShuffleFetchPlan(MapSizesByExecutorId(splitsByAddress.iterator, enableBatchFetch), lookup)
+    val metadataIndex = if (entries == null) MapOutputMetadataIndex.empty
+      else new MapOutputMetadataIndex(start, entries)
+    ShuffleFetchPlan(
+      MapSizesByExecutorId(splitsByAddress.iterator, enableBatchFetch), metadataIndex)
   }
 
   /**

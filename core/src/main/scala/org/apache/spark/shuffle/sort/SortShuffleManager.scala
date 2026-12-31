@@ -136,25 +136,25 @@ private[spark] class SortShuffleManager(conf: SparkConf)
     val baseShuffleHandle = handle.asInstanceOf[BaseShuffleHandle[K, _, C]]
     require(blockFetcher.isEmpty || !baseShuffleHandle.dependency.isShuffleMergeFinalizedMarked,
       "External shuffle retrieval does not support merged shuffle outputs")
-    val (blocksByAddress, canEnableBatchFetch, lookup) =
+    val (blocksByAddress, canEnableBatchFetch, metadataIndex) =
       if (baseShuffleHandle.dependency.isShuffleMergeFinalizedMarked) {
         val res = SparkEnv.get.mapOutputTracker.getPushBasedShuffleMapSizesByExecutorId(
           handle.shuffleId, startMapIndex, endMapIndex, startPartition, endPartition)
-        (res.iter, res.enableBatchFetch, MapOutputMetadataLookup.empty)
+        (res.iter, res.enableBatchFetch, MapOutputMetadataIndex.empty)
       } else if (blockFetcher.isDefined) {
         val plan = SparkEnv.get.mapOutputTracker.getShuffleFetchPlan(
           handle.shuffleId, startMapIndex, endMapIndex, startPartition, endPartition)
-        (plan.mapSizes.iter, false, plan.lookup)
+        (plan.mapSizes.iter, false, plan.metadataIndex)
       } else {
         val address = SparkEnv.get.mapOutputTracker.getMapSizesByExecutorId(
           handle.shuffleId, startMapIndex, endMapIndex, startPartition, endPartition)
-        (address, true, MapOutputMetadataLookup.empty)
+        (address, true, MapOutputMetadataIndex.empty)
       }
     new BlockStoreShuffleReader(
       handle.asInstanceOf[BaseShuffleHandle[K, _, C]], blocksByAddress, context, metrics,
       shouldBatchFetch =
         canEnableBatchFetch && canUseBatchFetch(startPartition, endPartition, context),
-      shuffleBlockFetcher = blockFetcher, metadataLookup = lookup)
+      shuffleBlockFetcher = blockFetcher, metadataIndex = metadataIndex)
   }
 
   /** Get a writer for a given partition. Called on executors by map tasks. */
