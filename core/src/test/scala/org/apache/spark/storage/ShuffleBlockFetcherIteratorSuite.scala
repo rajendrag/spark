@@ -31,7 +31,7 @@ import scala.concurrent.Future
 
 import io.netty.util.internal.OutOfDirectMemoryError
 import org.apache.logging.log4j.Level
-import org.mockito.ArgumentMatchers.{any, anyLong, eq => meq}
+import org.mockito.ArgumentMatchers.{any, anyInt, anyLong, eq => meq}
 import org.mockito.Mockito.{doThrow, mock, never, times, verify, when}
 import org.mockito.invocation.InvocationOnMock
 import org.mockito.stubbing.Answer
@@ -390,6 +390,55 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
     val iterator = createShuffleBlockIteratorWithDefaults(
       Map(address -> toBlockList(Seq(ShuffleBlockId(1, 3, 0)), 1, 2)), fetcher = Some(fetcher))
     intercept[FetchFailedException](iterator.next())
+  }
+
+  gridTest("external corruption skips producer diagnosis and releases buffers")(
+      Seq("memory retry", "disk retry", "during consumption")) { scenario =>
+    val id = ShuffleBlockId(1, 2L, 3)
+    val address = BlockManagerId("remote", "other-host", 2)
+    val buffers = mutable.ArrayBuffer.empty[ManagedBuffer]
+    val fetcher = new ShuffleBlockFetcher {
+      override def fetchBlocks(
+          ids: Array[String],
+          listener: BlockFetchingListener,
+          files: DownloadFileManager,
+          memory: Long): ShuffleFetchHandle = {
+        assert(ids.toList == List(id.toString))
+        val buffer = if (scenario == "disk retry" && buffers.nonEmpty) {
+          // Simulate a retry staged on disk to check its last reference is released.
+          val disk = mock(classOf[ShuffleBlockFetcher.DiskBuffer])
+          when(disk.size()).thenReturn(100L)
+          when(disk.createInputStream()).thenReturn(new CorruptStream())
+          disk
+        } else {
+          mockCorruptBuffer(100, if (scenario == "during consumption") 50 else 0)
+        }
+        buffers += buffer
+        try {
+          listener.onBlockFetchSuccess(ids.head, buffer)
+        } finally {
+          buffer.release()
+        }
+        () => ()
+      }
+    }
+    val iterator = createShuffleBlockIteratorWithDefaults(
+      Map(address -> toBlockList(Seq(id), 100L, 0)),
+      streamWrapperLimitSize = Some(100),
+      maxBytesInFlight = 100,
+      checksumEnabled = true,
+      fetcher = Some(fetcher))
+    intercept[FetchFailedException] {
+      val in = iterator.next()._2
+      Utils.readFully(in, new Array[Byte](100), 0, 100)
+    }
+    assert(buffers.size == (if (scenario == "during consumption") 1 else 2))
+    buffers.foreach { buffer =>
+      verify(buffer).retain()
+      verify(buffer, times(2)).release()
+    }
+    verify(transfer, never()).diagnoseCorruption(
+      any(), anyInt(), any(), anyInt(), anyLong(), anyInt(), anyLong(), any())
   }
 
   test("SPARK-36206: diagnose the block when it's corrupted twice") {

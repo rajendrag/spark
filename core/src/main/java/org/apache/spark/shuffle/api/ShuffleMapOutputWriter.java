@@ -60,8 +60,9 @@ public interface ShuffleMapOutputWriter {
    * {@link #abort(Throwable)} method will be invoked before propagating the exception.
    * <p>
    * Shuffle extensions which care about the cause of shuffle data corruption should store
-   * the checksums properly. When corruption happens, Spark would provide the checksum
-   * of the fetched partition to the shuffle extension to help diagnose the cause of corruption.
+   * the checksums with the corresponding map output. Spark's block manager can diagnose
+   * corruption of native blocks. Spark does not pass a reader checksum to an external
+   * {@link ShuffleBlockFetcher} or verify its returned bytes against these values.
    * <p>
    * This can also close any resources and clean up temporary state if necessary.
    * <p>

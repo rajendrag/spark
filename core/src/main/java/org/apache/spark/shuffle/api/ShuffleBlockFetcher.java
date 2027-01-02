@@ -46,8 +46,16 @@ public interface ShuffleBlockFetcher extends AutoCloseable {
    * ShuffleBlockId and ShuffleBlockBatchId strings. A batch covers consecutive partitions
    * of one map attempt selected by shouldFetchBlock, from startReduceId (inclusive) to
    * endReduceId (exclusive). Return their bytes in partition order in one buffer.
-   * Unless cancelled, report one terminal callback
-   * per ID, using the original ID. Success transfers a fully materialized block. Release the
+   * <p>
+   * Return exactly the bytes Spark supplied to each {@link ShufflePartitionWriter}. Preserve
+   * Spark's serialization, compression and I/O encryption. Reverse any additional storage
+   * transformations before returning the buffer. Spark decodes the stream after retrieval.
+   * <p>
+   * Spark cannot diagnose corruption of externally stored blocks through the producer's
+   * block manager. Report storage integrity failures through the failure callback.
+   * <p>
+   * Unless cancelled, report one terminal callback per ID using the original ID.
+   * Success transfers a fully materialized block. Release the
    * sender's reference after the callback. The memory allowance applies to the entire request;
    * zero means disk only. Use the supplied manager for staging and delete rejected files.
    */

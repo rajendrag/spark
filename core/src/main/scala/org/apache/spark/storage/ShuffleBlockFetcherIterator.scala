@@ -961,7 +961,7 @@ final class ShuffleBlockFetcherIterator(
 
     var result: FetchResult = null
     var input: InputStream = null
-    // This's only initialized when shuffle checksum is enabled.
+    // Only the native block manager can diagnose corruption using a reader checksum.
     var checkedIn: CheckedInputStream = null
     var streamCompressedOrEncrypted: Boolean = false
     // Take the next fetched result and try to decompress it to detect data corruption,
@@ -1025,7 +1025,8 @@ final class ShuffleBlockFetcherIterator(
           } else {
             try {
               val bufIn = buf.createInputStream()
-              if (checksumEnabled) {
+              checkedIn = null
+              if (checksumEnabled && !external) {
                 val checksum = ShuffleChecksumHelper.getChecksumByAlgorithm(checksumAlgorithm)
                 checkedIn = new CheckedInputStream(bufIn, checksum)
                 checkedIn
@@ -1070,10 +1071,10 @@ final class ShuffleBlockFetcherIterator(
               }
             } catch {
               case e: IOException =>
-                // When shuffle checksum is enabled, for a block that is corrupted twice,
-                // we'd calculate the checksum of the block by consuming the remaining data
-                // in the buf. So, we should release the buf later.
-                if (!(checksumEnabled && corruptedBlocks.contains(blockId))) {
+                // Only native in-memory retries need the remaining bytes for diagnosis.
+                val diagnose = checkedIn != null && corruptedBlocks.contains(blockId) &&
+                  !isDiskBuffer(buf) && !blockId.isShuffleChunk
+                if (!diagnose) {
                   buf.release()
                 }
 
@@ -1094,17 +1095,19 @@ final class ShuffleBlockFetcherIterator(
                   throwFetchFailedException(blockId, mapIndex, address, e)
                 } else if (corruptedBlocks.contains(blockId)) {
                   // It's the second time this block is detected corrupted
-                  if (checksumEnabled) {
-                    // Diagnose the cause of data corruption if shuffle checksum is enabled
-                    val diagnosisResponse = if (external) {
-                      s"Block $blockId is corrupted. External storage diagnosis is unavailable."
-                    } else {
+                  if (diagnose) {
+                    val diagnosisResponse = try {
                       diagnoseCorruption(checkedIn, address, blockId)
+                    } finally {
+                      buf.release()
                     }
-                    buf.release()
                     logError(diagnosisResponse)
                     throwFetchFailedException(
                       blockId, mapIndex, address, e, Some(diagnosisResponse))
+                  } else if (external && checksumEnabled) {
+                    val message =
+                      s"Block $blockId is corrupted. External storage diagnosis is unavailable."
+                    throwFetchFailedException(blockId, mapIndex, address, e, Some(message))
                   } else {
                     throwFetchFailedException(blockId, mapIndex, address, e)
                   }
@@ -1248,7 +1251,7 @@ final class ShuffleBlockFetcherIterator(
         currentResult.address,
         detectCorrupt && streamCompressedOrEncrypted,
         currentResult.isNetworkReqDone && !currentResult.external,
-        Option(checkedIn).filterNot(_ => currentResult.external)))
+        Option(checkedIn)))
   }
 
   /**
