@@ -285,6 +285,42 @@ class ShuffleBlockFetcherIteratorSuite extends SparkFunSuite {
     verifyFetchBlocksInvocationCount(1)
   }
 
+  test("batch after routing without spanning partitions assigned to the other backend") {
+    val native = Seq(ShuffleBlockBatchId(4, 17L, 0, 2), ShuffleBlockBatchId(4, 17L, 4, 6))
+    val plugin = Seq(ShuffleBlockBatchId(4, 17L, 2, 4), ShuffleBlockBatchId(4, 17L, 6, 8))
+    configureMockTransfer(native.map(id => (id: BlockId) -> createMockManagedBuffer()).toMap)
+    val routed = mutable.ArrayBuffer.empty[Int]
+    val fetcher = new ShuffleBlockFetcher {
+      override def shouldFetchBlock(
+          shuffleId: Int,
+          mapId: Long,
+          reduceId: Int,
+          data: java.util.Optional[BinaryMapOutputMetadata]): Boolean = {
+        routed += reduceId
+        reduceId % 4 >= 2
+      }
+      override def fetchBlocks(
+          ids: Array[String],
+          listener: BlockFetchingListener,
+          manager: DownloadFileManager,
+          memory: Long): ShuffleFetchHandle = {
+        assert(ids.toSeq == plugin.map(_.toString))
+        ids.foreach(id => listener.onBlockFetchSuccess(id, createMockManagedBuffer()))
+        () => ()
+      }
+    }
+    val blocks = (0 until 8).map(i => ShuffleBlockId(4, 17L, i))
+    val reader = createShuffleBlockIteratorWithDefaults(
+      Map(BlockManagerId("remote", "other-host", 2) -> toBlockList(blocks, 1L, 5)),
+      doBatchFetch = true, fetcher = Some(fetcher))
+    val seen = reader.map { case (id, in) =>
+      in.close()
+      id
+    }.toList
+    assert(seen.size == 4 && seen.toSet == (native ++ plugin).toSet)
+    assert(routed.toList == (0 until 8).toList)
+  }
+
   test("external fetches use remote budgets even for the same executor") {
     val bm = createMockBlockManager()
     val blocks = (0 until 3).map(i => ShuffleBlockId(1, i, 0))

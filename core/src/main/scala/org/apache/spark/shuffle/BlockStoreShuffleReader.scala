@@ -105,7 +105,7 @@ private[spark] class BlockStoreShuffleReader[K, C](
       SparkEnv.get.conf.get(config.SHUFFLE_CHECKSUM_ENABLED),
       SparkEnv.get.conf.get(config.SHUFFLE_CHECKSUM_ALGORITHM),
       readMetrics,
-      shuffleBlockFetcher.isEmpty && fetchContinuousBlocksInBatch,
+      fetchContinuousBlocksInBatch,
       shuffleBlockFetcher = shuffleBlockFetcher,
       metadataIndex = metadataIndex).toCompletionIterator
 

@@ -561,14 +561,16 @@ final class ShuffleBlockFetcherIterator(
         }
       } else if (localExecIds.contains(address.executorId)) {
         val mergedBlockInfos = mergeContinuousShuffleBlockIdsIfNeeded(
-          blockInfos.map(info => FetchBlockInfo(info._1, info._2, info._3)), doBatchFetch)
+          blockInfos.map(info => FetchBlockInfo(info._1, info._2, info._3)),
+          doBatchFetch, shuffleBlockFetcher.isDefined)
         numBlocksToFetch += mergedBlockInfos.size
         localBlocks ++= mergedBlockInfos.map(info => (info.blockId, info.mapIndex))
         localBlockBytes += mergedBlockInfos.map(_.size).sum
       } else if (blockManager.hostLocalDirManager.isDefined &&
         address.host == blockManager.blockManagerId.host) {
         val mergedBlockInfos = mergeContinuousShuffleBlockIdsIfNeeded(
-          blockInfos.map(info => FetchBlockInfo(info._1, info._2, info._3)), doBatchFetch)
+          blockInfos.map(info => FetchBlockInfo(info._1, info._2, info._3)),
+          doBatchFetch, shuffleBlockFetcher.isDefined)
         numBlocksToFetch += mergedBlockInfos.size
         val blocksForAddress =
           mergedBlockInfos.map(info => (info.blockId, info.size, info.mapIndex))
@@ -628,7 +630,8 @@ final class ShuffleBlockFetcherIterator(
       enableBatchFetch: Boolean,
       forMergedMetas: Boolean = false,
       usePluginFetcher: Boolean = false): ArrayBuffer[FetchBlockInfo] = {
-    val mergedBlocks = mergeContinuousShuffleBlockIdsIfNeeded(curBlocks, enableBatchFetch)
+    val mergedBlocks = mergeContinuousShuffleBlockIdsIfNeeded(
+      curBlocks, enableBatchFetch, shuffleBlockFetcher.isDefined)
     numBlocksToFetch += mergedBlocks.size
     val retBlocks = new ArrayBuffer[FetchBlockInfo]
     if (mergedBlocks.length <= maxBlocksInFlightPerAddress) {
@@ -1626,6 +1629,15 @@ object ShuffleBlockFetcherIterator {
   def mergeContinuousShuffleBlockIdsIfNeeded(
       blocks: collection.Seq[FetchBlockInfo],
       doBatchFetch: Boolean): collection.Seq[FetchBlockInfo] = {
+    mergeContinuousShuffleBlockIdsIfNeeded(blocks, doBatchFetch, requireConsecutiveIds = false)
+  }
+
+  // Without routing, gaps represent empty partitions. After routing, a missing partition
+  // may belong to the other backend, including when extending a batch from a prior request.
+  private[storage] def mergeContinuousShuffleBlockIdsIfNeeded(
+      blocks: collection.Seq[FetchBlockInfo],
+      doBatchFetch: Boolean,
+      requireConsecutiveIds: Boolean): collection.Seq[FetchBlockInfo] = {
     val result = if (doBatchFetch) {
       val curBlocks = new ArrayBuffer[FetchBlockInfo]
       val mergedBlockInfo = new ArrayBuffer[FetchBlockInfo]
@@ -1635,8 +1647,11 @@ object ShuffleBlockFetcherIterator {
 
         // The last merged block may comes from the input, and we can merge more blocks
         // into it, if the map id is the same.
-        def shouldMergeIntoPreviousBatchBlockId =
-          mergedBlockInfo.last.blockId.asInstanceOf[ShuffleBlockBatchId].mapId == startBlockId.mapId
+        def shouldMergeIntoPreviousBatchBlockId: Boolean = {
+          val previous = mergedBlockInfo.last.blockId.asInstanceOf[ShuffleBlockBatchId]
+          previous.shuffleId == startBlockId.shuffleId && previous.mapId == startBlockId.mapId &&
+            (!requireConsecutiveIds || previous.endReduceId == startBlockId.reduceId)
+        }
 
         val (startReduceId, size) =
           if (mergedBlockInfo.nonEmpty && shouldMergeIntoPreviousBatchBlockId) {
@@ -1672,8 +1687,10 @@ object ShuffleBlockFetcherIterator {
             curBlocks += info
           } else {
             val curBlockId = info.blockId.asInstanceOf[ShuffleBlockId]
-            val currentMapId = curBlocks.head.blockId.asInstanceOf[ShuffleBlockId].mapId
-            if (curBlockId.mapId != currentMapId) {
+            val previous = curBlocks.last.blockId.asInstanceOf[ShuffleBlockId]
+            if (curBlockId.mapId != previous.mapId ||
+                curBlockId.shuffleId != previous.shuffleId ||
+                (requireConsecutiveIds && curBlockId.reduceId != previous.reduceId + 1)) {
               mergedBlockInfo += mergeFetchBlockInfo(curBlocks)
               curBlocks.clear()
             }

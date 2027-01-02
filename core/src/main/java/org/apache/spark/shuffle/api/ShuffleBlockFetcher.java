@@ -42,7 +42,11 @@ public interface ShuffleBlockFetcher extends AutoCloseable {
   }
 
   /**
-   * Submit a request without blocking the task. Unless cancelled, report one terminal callback
+   * Submit a request without blocking the task. Fetchers must accept both individual
+   * ShuffleBlockId and ShuffleBlockBatchId strings. A batch covers consecutive partitions
+   * of one map attempt selected by shouldFetchBlock, from startReduceId (inclusive) to
+   * endReduceId (exclusive). Return their bytes in partition order in one buffer.
+   * Unless cancelled, report one terminal callback
    * per ID, using the original ID. Success transfers a fully materialized block. Release the
    * sender's reference after the callback. The memory allowance applies to the entire request;
    * zero means disk only. Use the supplied manager for staging and delete rejected files.

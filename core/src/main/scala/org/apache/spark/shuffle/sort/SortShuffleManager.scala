@@ -144,7 +144,7 @@ private[spark] class SortShuffleManager(conf: SparkConf)
       } else if (blockFetcher.isDefined) {
         val plan = SparkEnv.get.mapOutputTracker.getShuffleFetchPlan(
           handle.shuffleId, startMapIndex, endMapIndex, startPartition, endPartition)
-        (plan.mapSizes.iter, false, plan.metadataIndex)
+        (plan.mapSizes.iter, plan.mapSizes.enableBatchFetch, plan.metadataIndex)
       } else {
         val address = SparkEnv.get.mapOutputTracker.getMapSizesByExecutorId(
           handle.shuffleId, startMapIndex, endMapIndex, startPartition, endPartition)
